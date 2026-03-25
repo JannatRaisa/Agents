@@ -10,6 +10,7 @@ import {
   EXTERNAL_STALE_TIMEOUT_MS,
   FILE_WATCHER_POLL_INTERVAL_MS,
   PROJECT_SCAN_INTERVAL_MS,
+  TEXT_IDLE_DELAY_MS,
 } from './constants.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
@@ -102,13 +103,36 @@ export function ensureProjectScan(
   persistAgents: () => void,
 ): void {
   if (projectScanTimerRef.current) return;
-  // Seed with all existing JSONL files so we only react to truly new ones
+  // Seed with existing JSONL files so we only react to truly new ones.
+  // Skip recently-active files not owned by any agent — these may be
+  // external sessions (VS Code extension panel) that should be adopted.
   try {
     const files = fs
       .readdirSync(projectDir)
       .filter((f) => f.endsWith('.jsonl'))
       .map((f) => path.join(projectDir, f));
     for (const f of files) {
+      // Check if this file is already tracked by a restored agent
+      let owned = false;
+      for (const agent of agents.values()) {
+        if (agent.jsonlFile === f) {
+          owned = true;
+          break;
+        }
+      }
+      if (owned) {
+        knownJsonlFiles.add(f);
+        continue;
+      }
+      // Skip recently-active unowned files — let external scanner adopt them
+      try {
+        const stat = fs.statSync(f);
+        if (Date.now() - stat.mtimeMs < EXTERNAL_ACTIVE_THRESHOLD_MS) {
+          continue; // Don't seed — external scanner will pick this up
+        }
+      } catch {
+        /* stat failed, seed it as known */
+      }
       knownJsonlFiles.add(f);
     }
   } catch {
@@ -160,11 +184,20 @@ function scanForNewJsonlFiles(
       knownJsonlFiles.add(file);
       const activeAgent =
         activeAgentIdRef.current !== null ? agents.get(activeAgentIdRef.current) : undefined;
-      if (activeAgent && activeAgent.terminalRef) {
-        // Active terminal agent focused → /clear reassignment
-        // (only for terminal agents — external agents don't use /clear)
+      // /clear reassignment: only if ALL of these hold:
+      // 1. Active agent has a terminal (not an external agent)
+      // 2. Agent previously had data (linesProcessed > 0)
+      // 3. Agent's JSONL has gone stale (no data in last 5s)
+      // 4. No external agents exist (otherwise new JSONL could be from extension panel)
+      const hasExternalAgents = [...agents.values()].some((a) => a.isExternal);
+      const isClearCandidate = activeAgent
+        ? activeAgent.linesProcessed > 0 &&
+          Date.now() - activeAgent.lastDataAt > TEXT_IDLE_DELAY_MS &&
+          !hasExternalAgents
+        : false;
+      if (activeAgent && activeAgent.terminalRef && isClearCandidate) {
         console.log(
-          `[Pixel Agents] New JSONL detected: ${path.basename(file)}, reassigning to agent ${activeAgentIdRef.current}`,
+          `[Pixel Agents] New JSONL detected: ${path.basename(file)}, reassigning to agent ${activeAgentIdRef.current} (/clear)`,
         );
         reassignAgentToFile(
           activeAgentIdRef.current!,
@@ -238,9 +271,10 @@ function scanForNewJsonlFiles(
     }
   }
 
-  // Clean up orphaned agents whose terminals have been closed
+  // Clean up orphaned agents whose terminals have been closed (skip external agents)
   for (const [id, agent] of agents) {
-    if (agent.terminalRef.exitStatus !== undefined) {
+    if (agent.isExternal) continue;
+    if (agent.terminalRef && agent.terminalRef.exitStatus !== undefined) {
       console.log(`[Pixel Agents] Agent ${id}: terminal closed, cleaning up orphan`);
       // Stop file watching
       fileWatchers.get(id)?.close();
@@ -346,9 +380,13 @@ function adoptExternalSession(
     activeToolNames: new Map(),
     activeSubagentToolIds: new Map(),
     activeSubagentToolNames: new Map(),
+    backgroundAgentToolIds: new Set(),
     isWaiting: false,
     permissionSent: false,
     hadToolsInTurn: false,
+    lastDataAt: Date.now(),
+    linesProcessed: 0,
+    seenUnknownRecordTypes: new Set(),
   };
 
   agents.set(id, agent);
@@ -401,8 +439,6 @@ export function startExternalSessionScanning(
     const now = Date.now();
 
     for (const file of files) {
-      if (knownJsonlFiles.has(file)) continue;
-
       // Check if already tracked by an agent
       let tracked = false;
       for (const agent of agents.values()) {
@@ -444,6 +480,7 @@ export function startExternalSessionScanning(
  */
 export function startStaleExternalAgentCheck(
   agents: Map<number, AgentState>,
+  knownJsonlFiles: Set<string>,
   fileWatchers: Map<number, fs.FSWatcher>,
   pollingTimers: Map<number, ReturnType<typeof setInterval>>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
@@ -459,11 +496,12 @@ export function startStaleExternalAgentCheck(
     for (const [id, agent] of agents) {
       if (!agent.isExternal) continue;
 
+      // Only despawn if the JSONL file has been deleted from disk.
+      // Inactive external agents stay alive so they can resume when
+      // the session continues (e.g., claude --resume).
       try {
-        const stat = fs.statSync(agent.jsonlFile);
-        if (now - stat.mtimeMs > EXTERNAL_STALE_TIMEOUT_MS) {
-          toRemove.push(id);
-        }
+        fs.statSync(agent.jsonlFile);
+        // File still exists — keep the agent alive regardless of mtime
       } catch {
         // File deleted — remove agent
         toRemove.push(id);
@@ -471,6 +509,11 @@ export function startStaleExternalAgentCheck(
     }
 
     for (const id of toRemove) {
+      const agent = agents.get(id);
+      if (agent) {
+        // Remove from knownJsonlFiles so the file can be re-adopted if it becomes active again
+        knownJsonlFiles.delete(agent.jsonlFile);
+      }
       console.log(`[Pixel Agents] Removing stale external agent ${id}`);
       removeAgent(
         id,

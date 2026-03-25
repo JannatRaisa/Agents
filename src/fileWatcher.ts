@@ -4,10 +4,10 @@ import * as vscode from 'vscode';
 
 import { removeAgent } from './agentManager.js';
 import {
+  DISMISSED_COOLDOWN_MS,
   EXTERNAL_ACTIVE_THRESHOLD_MS,
   EXTERNAL_SCAN_INTERVAL_MS,
   EXTERNAL_STALE_CHECK_INTERVAL_MS,
-  EXTERNAL_STALE_TIMEOUT_MS,
   FILE_WATCHER_POLL_INTERVAL_MS,
   PROJECT_SCAN_INTERVAL_MS,
   TEXT_IDLE_DELAY_MS,
@@ -15,6 +15,9 @@ import {
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
+
+/** Files explicitly dismissed by the user (closed via X). Temporarily blocked from re-adoption. */
+export const dismissedJsonlFiles = new Map<string, number>(); // path → dismissal timestamp
 
 export function startFileWatching(
   agentId: number,
@@ -439,10 +442,17 @@ export function startExternalSessionScanning(
     const now = Date.now();
 
     for (const file of files) {
-      // Check if already tracked by an agent
+      // Skip files recently dismissed by the user (closed via X).
+      // Dismissal expires after DISMISSED_COOLDOWN_MS so resumed sessions can be re-adopted.
+      const dismissedAt = dismissedJsonlFiles.get(file);
+      if (dismissedAt && now - dismissedAt < DISMISSED_COOLDOWN_MS) continue;
+      if (dismissedAt) dismissedJsonlFiles.delete(file); // Expired, clean up
+
+      // Check if already tracked by an agent (normalize paths for comparison)
+      const normalizedFile = path.resolve(file);
       let tracked = false;
       for (const agent of agents.values()) {
-        if (agent.jsonlFile === file) {
+        if (path.resolve(agent.jsonlFile) === normalizedFile) {
           tracked = true;
           break;
         }

@@ -32,6 +32,7 @@ import {
   WORKSPACE_KEY_AGENT_SEATS,
 } from './constants.js';
 import {
+  dismissedJsonlFiles,
   ensureProjectScan,
   startExternalSessionScanning,
   startStaleExternalAgentCheck,
@@ -123,7 +124,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           if (agent.terminalRef) {
             agent.terminalRef.dispose();
           } else {
-            // External agent — just remove from tracking
+            // External agent — remove from tracking and dismiss the file
+            // so the external scanner doesn't re-adopt it
+            dismissedJsonlFiles.set(agent.jsonlFile, Date.now());
             removeAgent(
               message.id,
               this.agents,

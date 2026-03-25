@@ -13,6 +13,8 @@ export const EXTERNAL_ACTIVE_THRESHOLD_MS = 30_000;
 /** Remove external agents after this much inactivity */
 export const EXTERNAL_STALE_TIMEOUT_MS = 300_000; // 5 minutes
 export const EXTERNAL_STALE_CHECK_INTERVAL_MS = 30_000;
+/** How long a dismissed external agent file is blocked from re-adoption */
+export const DISMISSED_COOLDOWN_MS = 60_000;
 
 // ── Display Truncation ──────────────────────────────────────
 export const BASH_COMMAND_DISPLAY_MAX_LENGTH = 30;

@@ -2,10 +2,22 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { FILE_WATCHER_POLL_INTERVAL_MS, PROJECT_SCAN_INTERVAL_MS } from './constants.js';
+import { removeAgent } from './agentManager.js';
+import {
+  DISMISSED_COOLDOWN_MS,
+  EXTERNAL_ACTIVE_THRESHOLD_MS,
+  EXTERNAL_SCAN_INTERVAL_MS,
+  EXTERNAL_STALE_CHECK_INTERVAL_MS,
+  FILE_WATCHER_POLL_INTERVAL_MS,
+  PROJECT_SCAN_INTERVAL_MS,
+  TEXT_IDLE_DELAY_MS,
+} from './constants.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
+
+/** Files explicitly dismissed by the user (closed via X). Temporarily blocked from re-adoption. */
+export const dismissedJsonlFiles = new Map<string, number>(); // path → dismissal timestamp
 
 export function startFileWatching(
   agentId: number,
@@ -94,13 +106,36 @@ export function ensureProjectScan(
   persistAgents: () => void,
 ): void {
   if (projectScanTimerRef.current) return;
-  // Seed with all existing JSONL files so we only react to truly new ones
+  // Seed with existing JSONL files so we only react to truly new ones.
+  // Skip recently-active files not owned by any agent — these may be
+  // external sessions (VS Code extension panel) that should be adopted.
   try {
     const files = fs
       .readdirSync(projectDir)
       .filter((f) => f.endsWith('.jsonl'))
       .map((f) => path.join(projectDir, f));
     for (const f of files) {
+      // Check if this file is already tracked by a restored agent
+      let owned = false;
+      for (const agent of agents.values()) {
+        if (agent.jsonlFile === f) {
+          owned = true;
+          break;
+        }
+      }
+      if (owned) {
+        knownJsonlFiles.add(f);
+        continue;
+      }
+      // Skip recently-active unowned files — let external scanner adopt them
+      try {
+        const stat = fs.statSync(f);
+        if (Date.now() - stat.mtimeMs < EXTERNAL_ACTIVE_THRESHOLD_MS) {
+          continue; // Don't seed — external scanner will pick this up
+        }
+      } catch {
+        /* stat failed, seed it as known */
+      }
       knownJsonlFiles.add(f);
     }
   } catch {
@@ -150,13 +185,25 @@ function scanForNewJsonlFiles(
   for (const file of files) {
     if (!knownJsonlFiles.has(file)) {
       knownJsonlFiles.add(file);
-      if (activeAgentIdRef.current !== null) {
-        // Active agent focused → /clear reassignment
+      const activeAgent =
+        activeAgentIdRef.current !== null ? agents.get(activeAgentIdRef.current) : undefined;
+      // /clear reassignment: only if ALL of these hold:
+      // 1. Active agent has a terminal (not an external agent)
+      // 2. Agent previously had data (linesProcessed > 0)
+      // 3. Agent's JSONL has gone stale (no data in last 5s)
+      // 4. No external agents exist (otherwise new JSONL could be from extension panel)
+      const hasExternalAgents = [...agents.values()].some((a) => a.isExternal);
+      const isClearCandidate = activeAgent
+        ? activeAgent.linesProcessed > 0 &&
+          Date.now() - activeAgent.lastDataAt > TEXT_IDLE_DELAY_MS &&
+          !hasExternalAgents
+        : false;
+      if (activeAgent && activeAgent.terminalRef && isClearCandidate) {
         console.log(
-          `[Pixel Agents] New JSONL detected: ${path.basename(file)}, reassigning to agent ${activeAgentIdRef.current}`,
+          `[Pixel Agents] New JSONL detected: ${path.basename(file)}, reassigning to agent ${activeAgentIdRef.current} (/clear)`,
         );
         reassignAgentToFile(
-          activeAgentIdRef.current,
+          activeAgentIdRef.current!,
           file,
           agents,
           fileWatchers,
@@ -169,6 +216,7 @@ function scanForNewJsonlFiles(
       } else {
         // No active agent → try to adopt the focused terminal
         const activeTerminal = vscode.window.activeTerminal;
+        let adopted = false;
         if (activeTerminal) {
           let owned = false;
           for (const agent of agents.values()) {
@@ -192,6 +240,30 @@ function scanForNewJsonlFiles(
               webview,
               persistAgents,
             );
+            adopted = true;
+          }
+        }
+        // No terminal to adopt → check if this is an external session
+        // (e.g., Claude Code VS Code extension panel)
+        if (!adopted) {
+          try {
+            const stat = fs.statSync(file);
+            if (Date.now() - stat.mtimeMs < EXTERNAL_ACTIVE_THRESHOLD_MS) {
+              adoptExternalSession(
+                file,
+                projectDir,
+                nextAgentIdRef,
+                agents,
+                fileWatchers,
+                pollingTimers,
+                waitingTimers,
+                permissionTimers,
+                webview,
+                persistAgents,
+              );
+            }
+          } catch {
+            /* ignore stat errors */
           }
         } else {
           console.log(
@@ -202,9 +274,10 @@ function scanForNewJsonlFiles(
     }
   }
 
-  // Clean up orphaned agents whose terminals have been closed
+  // Clean up orphaned agents whose terminals have been closed (skip external agents)
   for (const [id, agent] of agents) {
-    if (agent.terminalRef.exitStatus !== undefined) {
+    if (agent.isExternal) continue;
+    if (agent.terminalRef && agent.terminalRef.exitStatus !== undefined) {
       console.log(`[Pixel Agents] Agent ${id}: terminal closed, cleaning up orphan`);
       // Stop file watching
       fileWatchers.get(id)?.close();
@@ -241,6 +314,7 @@ function adoptTerminalForFile(
   const agent: AgentState = {
     id,
     terminalRef: terminal,
+    isExternal: false,
     projectDir,
     jsonlFile,
     fileOffset: 0,
@@ -279,6 +353,191 @@ function adoptTerminalForFile(
     webview,
   );
   readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+}
+
+// ── External session support (VS Code extension panel, etc.) ──
+
+function adoptExternalSession(
+  jsonlFile: string,
+  projectDir: string,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): void {
+  const id = nextAgentIdRef.current++;
+  const agent: AgentState = {
+    id,
+    terminalRef: undefined,
+    isExternal: true,
+    projectDir,
+    jsonlFile,
+    fileOffset: 0,
+    lineBuffer: '',
+    activeToolIds: new Set(),
+    activeToolStatuses: new Map(),
+    activeToolNames: new Map(),
+    activeSubagentToolIds: new Map(),
+    activeSubagentToolNames: new Map(),
+    backgroundAgentToolIds: new Set(),
+    isWaiting: false,
+    permissionSent: false,
+    hadToolsInTurn: false,
+    lastDataAt: Date.now(),
+    linesProcessed: 0,
+    seenUnknownRecordTypes: new Set(),
+  };
+
+  agents.set(id, agent);
+  persistAgents();
+
+  console.log(`[Pixel Agents] Agent ${id}: detected external session ${path.basename(jsonlFile)}`);
+  webview?.postMessage({ type: 'agentCreated', id, isExternal: true });
+
+  startFileWatching(
+    id,
+    jsonlFile,
+    agents,
+    fileWatchers,
+    pollingTimers,
+    waitingTimers,
+    permissionTimers,
+    webview,
+  );
+  readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+}
+
+/**
+ * Periodically scans for external sessions (VS Code extension panel, etc.)
+ * that produce JSONL files without an associated terminal.
+ */
+export function startExternalSessionScanning(
+  projectDir: string,
+  knownJsonlFiles: Set<string>,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): ReturnType<typeof setInterval> {
+  return setInterval(() => {
+    let files: string[];
+    try {
+      files = fs
+        .readdirSync(projectDir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .map((f) => path.join(projectDir, f));
+    } catch {
+      return;
+    }
+
+    const now = Date.now();
+
+    for (const file of files) {
+      // Skip files recently dismissed by the user (closed via X).
+      // Dismissal expires after DISMISSED_COOLDOWN_MS so resumed sessions can be re-adopted.
+      const dismissedAt = dismissedJsonlFiles.get(file);
+      if (dismissedAt && now - dismissedAt < DISMISSED_COOLDOWN_MS) continue;
+      if (dismissedAt) dismissedJsonlFiles.delete(file); // Expired, clean up
+
+      // Check if already tracked by an agent (normalize paths for comparison)
+      const normalizedFile = path.resolve(file);
+      let tracked = false;
+      for (const agent of agents.values()) {
+        if (path.resolve(agent.jsonlFile) === normalizedFile) {
+          tracked = true;
+          break;
+        }
+      }
+      if (tracked) continue;
+
+      // Only adopt recently-active files
+      try {
+        const stat = fs.statSync(file);
+        if (now - stat.mtimeMs > EXTERNAL_ACTIVE_THRESHOLD_MS) continue;
+      } catch {
+        continue;
+      }
+
+      knownJsonlFiles.add(file);
+      adoptExternalSession(
+        file,
+        projectDir,
+        nextAgentIdRef,
+        agents,
+        fileWatchers,
+        pollingTimers,
+        waitingTimers,
+        permissionTimers,
+        webview,
+        persistAgents,
+      );
+    }
+  }, EXTERNAL_SCAN_INTERVAL_MS);
+}
+
+/**
+ * Periodically removes stale external agents whose JSONL files
+ * haven't been modified recently.
+ */
+export function startStaleExternalAgentCheck(
+  agents: Map<number, AgentState>,
+  knownJsonlFiles: Set<string>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): ReturnType<typeof setInterval> {
+  return setInterval(() => {
+    const now = Date.now();
+    const toRemove: number[] = [];
+
+    for (const [id, agent] of agents) {
+      if (!agent.isExternal) continue;
+
+      // Only despawn if the JSONL file has been deleted from disk.
+      // Inactive external agents stay alive so they can resume when
+      // the session continues (e.g., claude --resume).
+      try {
+        fs.statSync(agent.jsonlFile);
+        // File still exists — keep the agent alive regardless of mtime
+      } catch {
+        // File deleted — remove agent
+        toRemove.push(id);
+      }
+    }
+
+    for (const id of toRemove) {
+      const agent = agents.get(id);
+      if (agent) {
+        // Remove from knownJsonlFiles so the file can be re-adopted if it becomes active again
+        knownJsonlFiles.delete(agent.jsonlFile);
+      }
+      console.log(`[Pixel Agents] Removing stale external agent ${id}`);
+      removeAgent(
+        id,
+        agents,
+        fileWatchers,
+        pollingTimers,
+        waitingTimers,
+        permissionTimers,
+        jsonlPollTimers,
+        persistAgents,
+      );
+      webview?.postMessage({ type: 'agentClosed', id });
+    }
+  }, EXTERNAL_STALE_CHECK_INTERVAL_MS);
 }
 
 export function reassignAgentToFile(
